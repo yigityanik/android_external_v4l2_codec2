@@ -231,6 +231,31 @@ c2_status_t FormatConverter::convertBlock(uint64_t frameIndex,
     BlockEntry* entry = mAvailableQueue.front();
     std::shared_ptr<C2GraphicBlock> outputBlock = entry->mBlock;
 
+    if (inputLayout.type == C2PlanarLayout::TYPE_RGB &&
+        mOutFormat == VideoPixelFormat::NV12) {
+        if (!mGpuTried) {
+            mGpuTried = true;
+            mGpu = GpuFormatConverter::create();
+        }
+        if (mGpu) {
+            native_handle_t* src = android::UnwrapNativeCodec2GrallocHandle(inputBlock.handle());
+            native_handle_t* dst = android::UnwrapNativeCodec2GrallocHandle(outputBlock->handle());
+            bool gpuDone = src && dst &&
+                           mGpu->convertRGBAToNV12(src, dst, mVisibleSize.width,
+                                                   mVisibleSize.height);
+            if (src) native_handle_delete(src);
+            if (dst) native_handle_delete(dst);
+            if (gpuDone) {
+                entry->mAssociatedFrameIndex = frameIndex;
+                mAvailableQueue.pop();
+                *convertedBlock =
+                        outputBlock->share(C2Rect(mVisibleSize.width, mVisibleSize.height),
+                                           C2Fence());
+                return C2_OK;
+            }
+        }
+    }
+
     C2GraphicView outputView = outputBlock->map().get();
     C2PlanarLayout outputLayout = outputView.layout();
     uint8_t* dstY = outputView.data()[C2PlanarLayout::PLANE_Y];
