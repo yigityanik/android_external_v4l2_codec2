@@ -528,6 +528,7 @@ void V4L2Decoder::pumpDecodeRequest() {
         }
 
         mPendingDecodeCbs.insert(std::make_pair(bitstreamId, std::move(request.decodeCb)));
+        mLastQueuedBitstreamId = std::max(mLastQueuedBitstreamId, bitstreamId);
     }
 }
 
@@ -554,40 +555,12 @@ void V4L2Decoder::flush() {
         std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kAborted);
     }
 
-    // Streamoff both V4L2 queues to drop input and output buffers.
-    const bool isOutputStreaming = mOutputQueue->isStreaming();
+    // Restart only the input queue on seek; restarting the capture queue too
+    // triggers a fatal buffer assertion in Venus HFI 1xx firmware.
     mDevice->stopPolling();
-    mOutputQueue->streamoff();
-
-    // Extract currently enqueued output picture buffers to be queued later first.
-    // See b/270003218 and b/297228544.
-    for (auto& [v4l2Id, frame] : mFrameAtDevice) {
-        // Find corresponding mapping block ID (DMABUF ID) to V4L2 buffer ID.
-        // The buffer was enqueued to device therefore such mapping have to exist.
-        auto blockIdIter =
-                std::find_if(mBlockIdToV4L2Id.begin(), mBlockIdToV4L2Id.end(),
-                             [v4l2Id = v4l2Id](const auto& el) { return el.second == v4l2Id; });
-
-        ALOG_ASSERT(blockIdIter != mBlockIdToV4L2Id.end());
-        size_t blockId = blockIdIter->first;
-        mReuseFrameQueue.push(std::make_pair(blockId, std::move(frame)));
-    }
-    mFrameAtDevice.clear();
-
     mInputQueue->streamoff();
-
-    // Streamon both V4L2 queues.
     mInputQueue->streamon();
-    if (isOutputStreaming) {
-        mOutputQueue->streamon();
-    }
-
-    // If there is no free buffer at mOutputQueue, tryFetchVideoFrame() should be triggerred after
-    // a buffer is DQBUF from output queue. Now all the buffers are dropped at mOutputQueue, we
-    // have to trigger tryFetchVideoFrame() here.
-    if (mVideoFramePool) {
-        tryFetchVideoFrame();
-    }
+    mFlushedUpToBitstreamId = mLastQueuedBitstreamId;
 
     if (!mDevice->startPolling(mTaskRunner,
                                ::base::BindRepeating(&V4L2Decoder::serviceDeviceTask, mWeakThis),
@@ -670,7 +643,7 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
         auto frame = std::move(it->second);
         mFrameAtDevice.erase(it);
 
-        if (bytesUsed > 0) {
+        if (bytesUsed > 0 && bitstreamId > mFlushedUpToBitstreamId) {
             ALOGV("Send output frame(bitstreamId=%d) to client", bitstreamId);
             frame->setBitstreamId(bitstreamId);
             frame->setVisibleRect(mVisibleRect);

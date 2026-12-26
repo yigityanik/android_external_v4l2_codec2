@@ -154,6 +154,9 @@ private:
     // V4L2 buffer index.
     std::map<size_t, size_t> mBlockIdToV4L2Id;
 
+    int32_t mLastQueuedBitstreamId = -1;
+    int32_t mFlushedUpToBitstreamId = -1;
+
     State mState = State::Idle;
 
     scoped_refptr<::base::SequencedTaskRunner> mTaskRunner;
