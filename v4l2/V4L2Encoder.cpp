@@ -335,20 +335,20 @@ void V4L2Encoder::handleEncodeRequest() {
     }
     mEncodeRequests.pop();
 
+    // Queue buffers on output queue before streaming starts.
+    while (mOutputQueue->freeBuffersCount() > 0) {
+        if (!enqueueOutputBuffer()) return;
+    }
+
     // Start streaming and polling on the input and output queue if required.
     if (!mInputQueue->isStreaming()) {
         ALOG_ASSERT(!mOutputQueue->isStreaming());
-        if (!mOutputQueue->streamon() || !mInputQueue->streamon()) {
+        if (!mInputQueue->streamon() || !mOutputQueue->streamon()) {
             ALOGE("Failed to start streaming on input and output queue");
             onError();
             return;
         }
         startDevicePoll();
-    }
-
-    // Queue buffers on output queue. These buffers will be used to store the encoded bitstream.
-    while (mOutputQueue->freeBuffersCount() > 0) {
-        if (!enqueueOutputBuffer()) return;
     }
 
     // Drain the encoder if requested.
