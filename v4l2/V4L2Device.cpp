@@ -21,6 +21,7 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <utils/Trace.h>
 
 #include <algorithm>
@@ -2537,6 +2538,18 @@ void V4L2Device::closeDevice() {
     mDeviceFd.reset();
 }
 
+static bool isCameraNode(const std::string& path) {
+    static const std::string kDev = "/dev/";
+    if (path.compare(0, kDev.size(), kDev) != 0) return false;
+    const std::string sysfs = "/sys/class/video4linux/" + path.substr(kDev.size()) + "/name";
+    char name[64] = {};
+    int fd = HANDLE_EINTR(::open(sysfs.c_str(), O_RDONLY | O_CLOEXEC));
+    if (fd < 0) return false;
+    ssize_t n = HANDLE_EINTR(::read(fd, name, sizeof(name) - 1));
+    ::close(fd);
+    return n >= 4 && strncmp(name, "msm-", 4) == 0;
+}
+
 // static
 const V4L2Device::DeviceInfos& V4L2Device::getDeviceInfosForType(V4L2Device::Type type) {
     // video input/output devices are registered as /dev/videoX in V4L2.
@@ -2566,6 +2579,9 @@ const V4L2Device::DeviceInfos& V4L2Device::getDeviceInfosForType(V4L2Device::Typ
     DeviceInfos deviceInfos;
     for (int i = 0; i < 10; ++i) {
         std::string path = base::StringPrintf("%s%d", kVideoDevicePattern, i);
+        if (isCameraNode(path)) {
+            continue;
+        }
 
         scoped_refptr<V4L2Device> device = V4L2Device::create();
         if (!device->openDevicePath(path, type)) {
