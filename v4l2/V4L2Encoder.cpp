@@ -7,7 +7,14 @@
 
 #include <v4l2_codec2/v4l2/V4L2Encoder.h>
 
+#include <linux/dma-buf.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <optional>
 #include <vector>
 
@@ -752,8 +759,42 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
     auto& planes = frame->planes();
     auto index = frame->index();
     auto timestamp = frame->timestamp();
+    std::vector<int> fds = frame->fds();
 
     ALOGV("%s(): queuing input buffer (index: %" PRId64 ")", __func__, index);
+
+    if (!mInputMemoryChecked && !mInputQueue->isStreaming()) {
+        mInputMemoryChecked = true;
+        if (!mInputLayout->mMultiPlanar && !planes.empty() && !fds.empty()) {
+            const size_t requiredSize = mInputLayout->mPlanes[0].mSize;
+            const off_t dmabufSize = lseek(fds[0], 0, SEEK_END);
+            bool dmabufOk = dmabufSize >= static_cast<off_t>(requiredSize + planes[0].mOffset);
+            for (size_t i = 0; dmabufOk && i < planes.size(); ++i) {
+                if (planes[i].mStride != mInputLayout->mPlanes[i].mStride ||
+                    planes[i].mOffset - planes[0].mOffset != mInputLayout->mPlanes[i].mOffset) {
+                    dmabufOk = false;
+                }
+            }
+            if (!dmabufOk) {
+                ALOGI("Input DMABUF (size=%lld, stride=%u, uvOff=%zu) mismatches V4L2 layout "
+                      "(size=%zu, stride=%u, uvOff=%zu); falling back to MMAP input",
+                      static_cast<long long>(dmabufSize), planes[0].mStride,
+                      planes.size() > 1 ? planes[1].mOffset : size_t{0}, requiredSize,
+                      mInputLayout->mPlanes[0].mStride,
+                      mInputLayout->mPlanes.size() > 1 ? mInputLayout->mPlanes[1].mOffset
+                                                       : size_t{0});
+                mInputQueue->deallocateBuffers();
+                if (mInputQueue->allocateBuffers(kInputBufferCount, V4L2_MEMORY_MMAP) <
+                    kInputBufferCount) {
+                    ALOGE("Failed to allocate MMAP input buffers");
+                    return false;
+                }
+                mInputBuffers.clear();
+                mInputBuffers.resize(mInputQueue->allocatedBuffersCount());
+                mUseMmapInput = true;
+            }
+        }
+    }
 
     auto buffer = mInputQueue->getFreeBuffer();
     if (!buffer) {
@@ -767,46 +808,104 @@ bool V4L2Encoder::enqueueInputBuffer(std::unique_ptr<InputFrame> frame) {
              .tv_usec = static_cast<time_t>(timestamp % ::base::Time::kMicrosecondsPerSecond)});
     size_t bufferId = buffer->bufferId();
 
-    std::vector<int> fds = frame->fds();
-    if (mInputLayout->mMultiPlanar) {
-        // If the input format is multi-planar, then we need to submit one memory plane per color
-        // plane of our input frames.
-        for (size_t i = 0; i < planes.size(); ++i) {
-            size_t bytesUsed = ::base::checked_cast<size_t>(
-                    getArea(planeSize(format, i, mInputLayout->mCodedSize)).value());
+    if (mUseMmapInput) {
+        uint8_t* dst = static_cast<uint8_t*>(buffer->getPlaneMapping(0));
+        const size_t dstSize = buffer->getPlaneSize(0);
+        const off_t srcSize = !fds.empty() ? lseek(fds[0], 0, SEEK_END) : -1;
+        if (!dst || srcSize <= 0) {
+            ALOGE("Invalid MMAP input destination or source DMABUF (dst=%p, srcSize=%lld)", dst,
+                  static_cast<long long>(srcSize));
+            return false;
+        }
+        void* mapped = mmap(nullptr, static_cast<size_t>(srcSize), PROT_READ, MAP_SHARED, fds[0], 0);
+        if (mapped == MAP_FAILED) {
+            ALOGE("Failed to mmap input DMABUF: %s", strerror(errno));
+            return false;
+        }
+        struct dma_buf_sync sync = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+        ::ioctl(fds[0], DMA_BUF_IOCTL_SYNC, &sync);
+
+        const uint8_t* src = static_cast<const uint8_t*>(mapped);
+        bool copyOk = true;
+        for (size_t p = 0; p < planes.size(); ++p) {
+            const size_t rows = (p == 0) ? static_cast<size_t>(mVisibleSize.height)
+                                         : static_cast<size_t>((mVisibleSize.height + 1) / 2);
+            const size_t rowBytes =
+                    (p == 0 || format == VideoPixelFormat::NV12 || format == VideoPixelFormat::NV21)
+                            ? static_cast<size_t>(mVisibleSize.width)
+                            : static_cast<size_t>((mVisibleSize.width + 1) / 2);
+            const size_t srcStride = planes[p].mStride;
+            const size_t dstStride = mInputLayout->mPlanes[p].mStride;
+            const size_t srcOff = planes[p].mOffset;
+            const size_t dstOff = mInputLayout->mPlanes[p].mOffset;
+            if (rows == 0 || rowBytes == 0) continue;
+            if (srcOff + (rows - 1) * srcStride + rowBytes > static_cast<size_t>(srcSize) ||
+                dstOff + (rows - 1) * dstStride + rowBytes > dstSize) {
+                ALOGE("Plane %zu out of bounds during MMAP copy (srcSize=%zu, dstSize=%zu)", p,
+                      static_cast<size_t>(srcSize), dstSize);
+                copyOk = false;
+                break;
+            }
+            for (size_t r = 0; r < rows; ++r) {
+                memcpy(dst + dstOff + r * dstStride, src + srcOff + r * srcStride, rowBytes);
+            }
+        }
+
+        sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+        ::ioctl(fds[0], DMA_BUF_IOCTL_SYNC, &sync);
+        munmap(mapped, static_cast<size_t>(srcSize));
+        if (!copyOk) {
+            return false;
+        }
+
+        buffer->setPlaneBytesUsed(0, dstSize);
+        if (!std::move(*buffer).queueMMap()) {
+            ALOGE("Failed to queue input buffer using QueueMMap");
+            onError();
+            return false;
+        }
+    } else {
+        if (mInputLayout->mMultiPlanar) {
+            // If the input format is multi-planar, then we need to submit one memory plane per color
+            // plane of our input frames.
+            for (size_t i = 0; i < planes.size(); ++i) {
+                size_t bytesUsed = ::base::checked_cast<size_t>(
+                        getArea(planeSize(format, i, mInputLayout->mCodedSize)).value());
+
+                // TODO(crbug.com/901264): The way to pass an offset within a DMA-buf is not defined
+                // in V4L2 specification, so we abuse data_offset for now. Fix it when we have the
+                // right interface, including any necessary validation and potential alignment.
+                buffer->setPlaneDataOffset(i, planes[i].mOffset);
+                bytesUsed += planes[i].mOffset;
+                // Workaround: filling length should not be needed. This is a bug of videobuf2 library.
+                buffer->setPlaneSize(i, mInputLayout->mPlanes[i].mSize + planes[i].mOffset);
+                buffer->setPlaneBytesUsed(i, bytesUsed);
+            }
+        } else {
+            ALOG_ASSERT(!planes.empty());
+            // If the input format is single-planar, then we only submit one buffer which contains
+            // all the color planes.
+            size_t bytesUsed = std::max(allocationSize(format, mInputLayout->mCodedSize),
+                                        mInputLayout->mPlanes[0].mSize);
 
             // TODO(crbug.com/901264): The way to pass an offset within a DMA-buf is not defined
             // in V4L2 specification, so we abuse data_offset for now. Fix it when we have the
             // right interface, including any necessary validation and potential alignment.
-            buffer->setPlaneDataOffset(i, planes[i].mOffset);
-            bytesUsed += planes[i].mOffset;
+            buffer->setPlaneDataOffset(0, planes[0].mOffset);
+            bytesUsed += planes[0].mOffset;
             // Workaround: filling length should not be needed. This is a bug of videobuf2 library.
-            buffer->setPlaneSize(i, mInputLayout->mPlanes[i].mSize + planes[i].mOffset);
-            buffer->setPlaneBytesUsed(i, bytesUsed);
+            buffer->setPlaneSize(0, bytesUsed);
+            buffer->setPlaneBytesUsed(0, bytesUsed);
+            // We only have one memory plane so we shall submit only one FD. The others are duplicates
+            // of the first one anyway.
+            fds.resize(1);
         }
-    } else {
-        ALOG_ASSERT(!planes.empty());
-        // If the input format is single-planar, then we only submit one buffer which contains
-        // all the color planes.
-        size_t bytesUsed = allocationSize(format, mInputLayout->mCodedSize);
 
-        // TODO(crbug.com/901264): The way to pass an offset within a DMA-buf is not defined
-        // in V4L2 specification, so we abuse data_offset for now. Fix it when we have the
-        // right interface, including any necessary validation and potential alignment.
-        buffer->setPlaneDataOffset(0, planes[0].mOffset);
-        bytesUsed += planes[0].mOffset;
-        // Workaround: filling length should not be needed. This is a bug of videobuf2 library.
-        buffer->setPlaneSize(0, bytesUsed);
-        buffer->setPlaneBytesUsed(0, bytesUsed);
-        // We only have one memory plane so we shall submit only one FD. The others are duplicates
-        // of the first one anyway.
-        fds.resize(1);
-    }
-
-    if (!std::move(*buffer).queueDMABuf(fds)) {
-        ALOGE("Failed to queue input buffer using QueueDMABuf");
-        onError();
-        return false;
+        if (!std::move(*buffer).queueDMABuf(fds)) {
+            ALOGE("Failed to queue input buffer using QueueDMABuf");
+            onError();
+            return false;
+        }
     }
 
     ALOGV("Queued buffer in input queue (index: %" PRId64 ", timestamp: %" PRId64
@@ -1019,6 +1118,8 @@ bool V4L2Encoder::createInputBuffers() {
     }
 
     mInputBuffers.resize(mInputQueue->allocatedBuffersCount());
+    mInputMemoryChecked = false;
+    mUseMmapInput = false;
     return true;
 }
 
@@ -1048,6 +1149,8 @@ void V4L2Encoder::destroyInputBuffers() {
     if (!mInputQueue || mInputQueue->allocatedBuffersCount() == 0) return;
     mInputQueue->deallocateBuffers();
     mInputBuffers.clear();
+    mInputMemoryChecked = false;
+    mUseMmapInput = false;
 }
 
 void V4L2Encoder::destroyOutputBuffers() {

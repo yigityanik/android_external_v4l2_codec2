@@ -171,6 +171,10 @@ private:
     scoped_refptr<V4L2Queue> mInputQueue;
     scoped_refptr<V4L2Queue> mOutputQueue;
 
+    // Input buffer memory mode negotiated on the first frame.
+    bool mInputMemoryChecked = false;
+    bool mUseMmapInput = false;
+
     // List of frames associated with each buffer in the V4L2 device input queue.
     std::vector<std::unique_ptr<InputFrame>> mInputBuffers;
     // List of bitstream buffers associated with each buffer in the V4L2 device output queue.
