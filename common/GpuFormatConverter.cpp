@@ -4,7 +4,7 @@
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
-#include <GLES2/gl2.h>
+#include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 #include <dlfcn.h>
 #include <drm/drm_fourcc.h>
@@ -40,7 +40,8 @@ namespace {
     X(glCreateShader) X(glShaderSource) X(glCompileShader) X(glGetShaderiv)                    \
     X(glGetShaderInfoLog) X(glDeleteShader) X(glCreateProgram) X(glAttachShader)               \
     X(glBindAttribLocation) X(glLinkProgram) X(glGetProgramiv) X(glDeleteProgram)              \
-    X(glGetUniformLocation) X(glUseProgram) X(glUniform1i) X(glUniform2f) X(glGenTextures)     \
+    X(glGetUniformLocation) X(glUseProgram) X(glUniform1i) X(glUniform2f) X(glDrawBuffers)     \
+    X(glGenTextures)                                                                           \
     X(glBindTexture) X(glTexParameteri) X(glDeleteTextures) X(glGenFramebuffers)               \
     X(glDeleteFramebuffers) X(glBindFramebuffer) X(glFramebufferTexture2D)                     \
     X(glCheckFramebufferStatus) X(glViewport) X(glVertexAttribPointer)                         \
@@ -103,6 +104,7 @@ bool loadMesa() {
 #define glUseProgram p_glUseProgram
 #define glUniform1i p_glUniform1i
 #define glUniform2f p_glUniform2f
+#define glDrawBuffers p_glDrawBuffers
 #define glGenTextures p_glGenTextures
 #define glBindTexture p_glBindTexture
 #define glTexParameteri p_glTexParameteri
@@ -169,6 +171,38 @@ const char* kFsUV =
         "  gl_FragColor = vec4(u, v, 0.0, 1.0);\n"
         "}\n";
 
+const char* kVsOnce =
+        "#version 300 es\n"
+        "layout(location = 0) in vec2 aPos;\n"
+        "void main() { gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+
+const char* kFsOnce =
+        "#version 300 es\n"
+        "precision highp float;\n"
+        "uniform highp sampler2D uTex;\n"
+        "layout(location = 0) out vec4 oY0;\n"
+        "layout(location = 1) out vec4 oY1;\n"
+        "layout(location = 2) out vec4 oUV;\n"
+        "const vec3 ky = vec3(0.2578, 0.5039, 0.0977);\n"
+        "const vec3 ku = vec3(-0.1484, -0.2891, 0.4375);\n"
+        "const vec3 kv = vec3(0.4375, -0.3672, -0.0703);\n"
+        "void main() {\n"
+        "  ivec2 p = ivec2(gl_FragCoord.xy) * ivec2(4, 2);\n"
+        "  vec3 a = texelFetch(uTex, p, 0).rgb;\n"
+        "  vec3 b = texelFetch(uTex, p + ivec2(1, 0), 0).rgb;\n"
+        "  vec3 c = texelFetch(uTex, p + ivec2(2, 0), 0).rgb;\n"
+        "  vec3 d = texelFetch(uTex, p + ivec2(3, 0), 0).rgb;\n"
+        "  vec3 e = texelFetch(uTex, p + ivec2(0, 1), 0).rgb;\n"
+        "  vec3 f = texelFetch(uTex, p + ivec2(1, 1), 0).rgb;\n"
+        "  vec3 g = texelFetch(uTex, p + ivec2(2, 1), 0).rgb;\n"
+        "  vec3 h = texelFetch(uTex, p + ivec2(3, 1), 0).rgb;\n"
+        "  oY0 = vec4(dot(a, ky), dot(b, ky), dot(c, ky), dot(d, ky)) + 0.0625;\n"
+        "  oY1 = vec4(dot(e, ky), dot(f, ky), dot(g, ky), dot(h, ky)) + 0.0625;\n"
+        "  vec3 l = (a + b + e + f) * 0.25;\n"
+        "  vec3 m = (c + d + g + h) * 0.25;\n"
+        "  oUV = vec4(dot(l, ku), dot(l, kv), dot(m, ku), dot(m, kv)) + 0.5;\n"
+        "}\n";
+
 bool isRgbFourcc(uint32_t f) {
     return f == DRM_FORMAT_ABGR8888 || f == DRM_FORMAT_XBGR8888 || f == DRM_FORMAT_ARGB8888 ||
            f == DRM_FORMAT_XRGB8888;
@@ -190,8 +224,8 @@ GLuint compile(GLenum type, const char* src) {
     return s;
 }
 
-GLuint link(const char* fs) {
-    GLuint v = compile(GL_VERTEX_SHADER, kVs);
+GLuint link(const char* fs, const char* vs = kVs) {
+    GLuint v = compile(GL_VERTEX_SHADER, vs);
     GLuint f = compile(GL_FRAGMENT_SHADER, fs);
     if (!v || !f) return 0;
     GLuint p = glCreateProgram();
@@ -220,7 +254,7 @@ struct GpuFormatConverter::Impl {
     PFNEGLCREATEIMAGEKHRPROC createImage = nullptr;
     PFNEGLDESTROYIMAGEKHRPROC destroyImage = nullptr;
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC imageTargetTexture = nullptr;
-    GLuint progY = 0, progUV = 0, fbo = 0;
+    GLuint progY = 0, progUV = 0, progOnce = 0, fbo = 0;
     GLint scaleY = -1, scaleUV = -1;
 
     using Key = std::tuple<uint64_t, uint32_t, uint32_t, uint32_t, int, int>;
@@ -229,7 +263,7 @@ struct GpuFormatConverter::Impl {
         GLuint tex;
         uint64_t used;
     };
-    static constexpr size_t kMaxCached = 16;
+    static constexpr size_t kMaxCached = 24;
     std::map<Key, Cached> cache;
     uint64_t tick = 0;
 
@@ -287,6 +321,7 @@ struct GpuFormatConverter::Impl {
             if (fbo) glDeleteFramebuffers(1, &fbo);
             if (progY) glDeleteProgram(progY);
             if (progUV) glDeleteProgram(progUV);
+            if (progOnce) glDeleteProgram(progOnce);
         }
         eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (surf != EGL_NO_SURFACE) eglDestroySurface(dpy, surf);
@@ -319,7 +354,7 @@ struct GpuFormatConverter::Impl {
             ALOGE("eglChooseConfig failed: 0x%x", eglGetError());
             return false;
         }
-        const EGLint ctxAttrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+        const EGLint ctxAttrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
         ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctxAttrs);
         if (ctx == EGL_NO_CONTEXT) {
             ALOGE("eglCreateContext failed: 0x%x", eglGetError());
@@ -348,7 +383,10 @@ struct GpuFormatConverter::Impl {
 
         progY = link(kFsY);
         progUV = link(kFsUV);
-        if (!progY || !progUV) return false;
+        progOnce = link(kFsOnce, kVsOnce);
+        if (!progY || !progUV || !progOnce) return false;
+        glUseProgram(progOnce);
+        glUniform1i(glGetUniformLocation(progOnce, "uTex"), 0);
         const GLuint progs[] = {progY, progUV};
         GLint* scales[] = {&scaleY, &scaleUV};
         for (int i = 0; i < 2; i++) {
@@ -397,6 +435,30 @@ struct GpuFormatConverter::Impl {
         if (img == EGL_NO_IMAGE_KHR)
             ALOGE("dma-buf import failed (fourcc 0x%x %dx%d): 0x%x", fourcc, w, hgt, eglGetError());
         return img;
+    }
+
+    bool passOnce(GLuint src, const GLuint (&dst)[3], int w, int h) {
+        static const GLenum kBufs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1,
+                                       GL_COLOR_ATTACHMENT2};
+        for (int i = 0; i < 3; i++)
+            glFramebufferTexture2D(GL_FRAMEBUFFER, kBufs[i], GL_TEXTURE_2D, dst[i], 0);
+        glDrawBuffers(3, kBufs);
+        const GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (st == GL_FRAMEBUFFER_COMPLETE) {
+            static const GLfloat tri[] = {-1.f, -1.f, 3.f, -1.f, -1.f, 3.f};
+            glBindTexture(GL_TEXTURE_2D, src);
+            glViewport(0, 0, w, h);
+            glUseProgram(progOnce);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, tri);
+            glEnableVertexAttribArray(0);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        } else {
+            ALOGE("framebuffer incomplete: 0x%x", st);
+        }
+        for (int i = 1; i < 3; i++)
+            glFramebufferTexture2D(GL_FRAMEBUFFER, kBufs[i], GL_TEXTURE_2D, 0, 0);
+        glDrawBuffers(1, kBufs);
+        return st == GL_FRAMEBUFFER_COMPLETE;
     }
 
     bool pass(GLuint prog, GLint scaleLoc, GLuint src, GLuint target, int w, int h, float sx,
@@ -457,15 +519,28 @@ bool GpuFormatConverter::convert(const native_handle_t* src, int yFd, uint32_t y
     }
 
     const GLuint in = d.texFor(src, 0, srcFmt, srcW, srcH);
-    const GLuint y = d.texFor(yFd, yOffset, yStride, DRM_FORMAT_R8, width, height);
-    const GLuint uv = d.texFor(uvFd, uvOffset, uvStride, DRM_FORMAT_GR88, width / 2, height / 2);
-    bool ok = in && y && uv;
+    const bool once = !((width | yStride | uvStride) & 3);
+    GLuint y = 0, uv = 0, dst[3] = {};
+    if (once) {
+        const int w = width / 4, h = height / 2;
+        dst[0] = d.texFor(yFd, yOffset, yStride * 2, DRM_FORMAT_ABGR8888, w, h);
+        dst[1] = d.texFor(yFd, yOffset + yStride, yStride * 2, DRM_FORMAT_ABGR8888, w, h);
+        dst[2] = d.texFor(uvFd, uvOffset, uvStride, DRM_FORMAT_ABGR8888, w, h);
+    } else {
+        y = d.texFor(yFd, yOffset, yStride, DRM_FORMAT_R8, width, height);
+        uv = d.texFor(uvFd, uvOffset, uvStride, DRM_FORMAT_GR88, width / 2, height / 2);
+    }
+    bool ok = in && (once ? dst[0] && dst[1] && dst[2] : y && uv);
     if (ok) {
         glBindFramebuffer(GL_FRAMEBUFFER, d.fbo);
-        const float sx = static_cast<float>(width) / srcW;
-        const float sy = static_cast<float>(height) / srcH;
-        ok = d.pass(d.progY, d.scaleY, in, y, width, height, sx, sy) &&
-             d.pass(d.progUV, d.scaleUV, in, uv, width / 2, height / 2, sx, sy);
+        if (once) {
+            ok = d.passOnce(in, dst, width / 4, height / 2);
+        } else {
+            const float sx = static_cast<float>(width) / srcW;
+            const float sy = static_cast<float>(height) / srcH;
+            ok = d.pass(d.progY, d.scaleY, in, y, width, height, sx, sy) &&
+                 d.pass(d.progUV, d.scaleUV, in, uv, width / 2, height / 2, sx, sy);
+        }
         glFinish();
         GLenum err = glGetError();
         if (err != GL_NO_ERROR) {
