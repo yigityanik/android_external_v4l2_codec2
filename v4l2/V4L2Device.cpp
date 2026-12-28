@@ -811,6 +811,14 @@ size_t V4L2Queue::allocateBuffers(size_t count, enum v4l2_memory memory) {
     reqbufs.count = count;
     reqbufs.type = mType;
     reqbufs.memory = memory;
+    if (memory == V4L2_MEMORY_MMAP && mType == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+#ifdef V4L2_MEMORY_FLAG_NON_COHERENT
+        reqbufs.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
+#else
+        static_assert(sizeof(reqbufs) == 20);
+        reinterpret_cast<uint8_t*>(&reqbufs)[16] = 0x01;
+#endif
+    }
     ALOGVQ("Requesting %zu buffers.", count);
 
     ret = mDevice->ioctl(VIDIOC_REQBUFS, &reqbufs);
