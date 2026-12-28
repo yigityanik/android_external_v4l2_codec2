@@ -930,26 +930,13 @@ bool V4L2Encoder::enqueueOutputBuffer() {
         return false;
     }
 
-    std::unique_ptr<BitstreamBuffer> bitstreamBuffer;
-    mFetchOutputBufferCb.Run(mOutputBufferSize, &bitstreamBuffer);
-    if (!bitstreamBuffer) {
-        ALOGE("Failed to fetch output block");
-        onError();
-        return false;
-    }
-
     size_t bufferId = buffer->bufferId();
-
-    std::vector<int> fds;
-    fds.push_back(bitstreamBuffer->dmabuf->handle()->data[0]);
-    if (!std::move(*buffer).queueDMABuf(fds)) {
-        ALOGE("Failed to queue output buffer using QueueDMABuf");
+    if (!std::move(*buffer).queueMMap()) {
+        ALOGE("Failed to queue output buffer using QueueMMap");
         onError();
         return false;
     }
 
-    ALOG_ASSERT(!mOutputBuffers[bufferId]);
-    mOutputBuffers[bufferId] = std::move(bitstreamBuffer);
     ALOGV("%s(): Queued buffer in output queue (bufferId: %zu)", __func__, bufferId);
     return true;
 }
@@ -1030,54 +1017,43 @@ bool V4L2Encoder::dequeueOutputBuffer() {
           ", bufferId: %zu, data size: %zu, EOS: %d)",
           timestamp.InMicroseconds(), buffer->bufferId(), encodedDataSize, buffer->isLast());
 
-    if (!mOutputBuffers[buffer->bufferId()]) {
-        ALOGE("Failed to find output block associated with output buffer");
-        onError();
-        return false;
-    }
-
-    std::unique_ptr<BitstreamBuffer> bitstreamBuffer =
-            std::move(mOutputBuffers[buffer->bufferId()]);
     if (encodedDataSize > 0) {
+        const uint8_t* mapped = static_cast<const uint8_t*>(buffer->getPlaneMapping(0));
+        if (!mapped) {
+            ALOGE("Failed to map output buffer");
+            onError();
+            return false;
+        }
+        const uint8_t* payload = mapped + buffer->getPlaneDataOffset(0);
+
+        std::unique_ptr<BitstreamBuffer> bitstreamBuffer;
+        mFetchOutputBufferCb.Run(mOutputBufferSize, &bitstreamBuffer);
+        if (!bitstreamBuffer) {
+            ALOGE("Failed to fetch output block");
+            onError();
+            return false;
+        }
+        C2WriteView writeView = bitstreamBuffer->dmabuf->map().get();
+        size_t copySize = std::min(encodedDataSize, static_cast<size_t>(writeView.size()));
+
         if (!mInjectParamsBeforeIDR) {
-            // No need to inject SPS or PPS before IDR frames, we can just return the buffer as-is.
-            mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),
+            memcpy(writeView.data(), payload, copySize);
+            mOutputBufferDoneCb.Run(copySize, timestamp.InMicroseconds(),
                                     buffer->isKeyframe(), std::move(bitstreamBuffer));
         } else if (!buffer->isKeyframe()) {
-            // We need to inject SPS and PPS before IDR frames, but this frame is not a key frame.
-            // We can return the buffer as-is, but need to update our SPS and PPS cache if required.
-            C2ConstLinearBlock constBlock = bitstreamBuffer->dmabuf->share(
-                    bitstreamBuffer->dmabuf->offset(), encodedDataSize, C2Fence());
-            C2ReadView readView = constBlock.map().get();
-            extractSPSPPS(readView.data(), encodedDataSize, &mCachedSPS, &mCachedPPS);
-            mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),
+            extractSPSPPS(payload, encodedDataSize, &mCachedSPS, &mCachedPPS);
+            memcpy(writeView.data(), payload, copySize);
+            mOutputBufferDoneCb.Run(copySize, timestamp.InMicroseconds(),
                                     buffer->isKeyframe(), std::move(bitstreamBuffer));
         } else {
-            // We need to inject our cached SPS and PPS NAL units to the IDR frame. It's possible
-            // this frame already has SPS and PPS NAL units attached, in which case we only need to
-            // update our cached SPS and PPS.
-            C2ConstLinearBlock constBlock = bitstreamBuffer->dmabuf->share(
-                    bitstreamBuffer->dmabuf->offset(), encodedDataSize, C2Fence());
-            C2ReadView readView = constBlock.map().get();
-
-            // Allocate a new buffer to copy the data with prepended SPS and PPS into.
-            std::unique_ptr<BitstreamBuffer> prependedBitstreamBuffer;
-            mFetchOutputBufferCb.Run(mOutputBufferSize, &prependedBitstreamBuffer);
-            if (!prependedBitstreamBuffer) {
-                ALOGE("Failed to fetch output block");
-                onError();
-                return false;
-            }
-            C2WriteView writeView = prependedBitstreamBuffer->dmabuf->map().get();
-
-            // If there is not enough space in the output buffer just return the original buffer.
-            size_t newSize = prependSPSPPSToIDR(readView.data(), encodedDataSize, writeView.data(),
+            size_t newSize = prependSPSPPSToIDR(payload, encodedDataSize, writeView.data(),
                                                 writeView.size(), &mCachedSPS, &mCachedPPS);
             if (newSize > 0) {
                 mOutputBufferDoneCb.Run(newSize, timestamp.InMicroseconds(), buffer->isKeyframe(),
-                                        std::move(prependedBitstreamBuffer));
+                                        std::move(bitstreamBuffer));
             } else {
-                mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),
+                memcpy(writeView.data(), payload, copySize);
+                mOutputBufferDoneCb.Run(copySize, timestamp.InMicroseconds(),
                                         buffer->isKeyframe(), std::move(bitstreamBuffer));
             }
         }
@@ -1131,7 +1107,7 @@ bool V4L2Encoder::createOutputBuffers() {
 
     // No memory is allocated here, we just generate a list of buffers on the output queue, which
     // will hold memory handles to the real buffers.
-    if (mOutputQueue->allocateBuffers(kOutputBufferCount, V4L2_MEMORY_DMABUF) <
+    if (mOutputQueue->allocateBuffers(kOutputBufferCount, V4L2_MEMORY_MMAP) <
         kOutputBufferCount) {
         ALOGE("Failed to create V4L2 output buffers.");
         return false;
